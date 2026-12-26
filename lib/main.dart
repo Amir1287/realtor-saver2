@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'package:excel/excel.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -41,6 +42,8 @@ const _js = r'''
   var edu=t('.realtorCardEducation',card);
   var imgEl=q('img.realtorCardImage',card);
   var photo=imgEl?(imgEl.currentSrc||imgEl.src):'';
+  var web=card.querySelector('a.websiteLink,a[class*="ebsiteLink"]');
+  var hasWebsite=!!web&&!!(web.offsetWidth||web.offsetHeight||web.getClientRects().length);
   var lines=[];
   function add(v){v=(v||'').replace(/\s+/g,' ').trim();if(v&&lines.indexOf(v)<0)lines.push(v);}
   add(pos);
@@ -57,7 +60,7 @@ const _js = r'''
     if(v&&phones.indexOf(v)<0)phones.push(v);
   });
   if(phones.length)lines.push(phones.join(' | '));
-  return JSON.stringify({blocked:false,hasCard:true,name:name,bio:lines.join('\n').trim(),photo:photo});
+  return JSON.stringify({blocked:false,hasCard:true,hasWebsite:hasWebsite,name:name,bio:lines.join('\n').trim(),photo:photo});
 })()
 ''';
 
@@ -71,8 +74,50 @@ const _agentsJs = r'''
     var h=a.href.split('?')[0].split('#')[0];
     if(/\/agent\/\d+/.test(h)&&out.indexOf(h)<0)out.push(h);
   });
-  return JSON.stringify({blocked:blocked,links:out});
+  var hasWeb=false;
+  [].forEach.call(document.querySelectorAll('a'),function(a){
+    if(hasWeb)return;
+    var c=String(a.className||''),tx=(a.innerText||a.textContent||'').replace(/\s+/g,' ').trim();
+    if(!(/website/i.test(c)||/^website$/i.test(tx)))return;
+    if(a.closest('[class*="fficeCard"],[id*="ffice"]'))return;
+    if(!a.closest('[class*="ealtor"],[class*="gent"]'))return;
+    if(a.offsetWidth||a.offsetHeight||a.getClientRects().length)hasWeb=true;
+  });
+  return JSON.stringify({blocked:blocked,links:out,hasWebsite:hasWeb});
 })()
+''';
+
+
+// Reads the list of houses on a search-results page (25 per page) + pagination state
+const _cardsJs = r'''
+(function(){
+  var out=[];
+  [].forEach.call(document.querySelectorAll('a.listingDetailsLink'),function(a){
+    var h=a.href.split('?')[0].split('#')[0];
+    var m=h.match(/\/real-estate\/(\d+)/);
+    if(!m)return;
+    for(var i=0;i<out.length;i++){if(out[i].id===m[1])return;}
+    out.push({id:m[1],href:h});
+  });
+  var nx=document.getElementById('lnkNextResultsPage');
+  var sel=document.getElementById('ddlResultsPages');
+  return JSON.stringify({cards:out,nextOk:!!nx&&!/disabled/.test(nx.className),page:sel?sel.value:''});
+})()
+''';
+
+// Clicks / checks the heart (favourite) icon of a house card on the list page
+const _heartJs = r'''
+(function(id,mode){
+  var els=[].slice.call(document.querySelectorAll('a.favouriteIcon'));
+  var a=els.filter(function(e){return (e.getAttribute('data-value')||'').indexOf(id+'_')===0;})[0];
+  if(!a)return 'nocard';
+  var img=a.querySelector('img');
+  var empty=!img||/empty/i.test(img.src||'');
+  if(mode==='check')return empty?'empty':'full';
+  if(!empty)return 'already';
+  a.click();
+  return 'clicked';
+})('__ID__','__MODE__')
 ''';
 
 // Injected into the in-app browser: detects the "favourite" (heart) click
@@ -87,6 +132,8 @@ const _hookJs = r'''
   }
   function isHeart(el){var h=hint(el);return favRe.test(h)&&!/search/i.test(h);}
   function pressed(el){
+    var im=el.querySelector?el.querySelector('img'):null;
+    if(im&&/heart/i.test(im.src||''))return /empty/i.test(im.src)?false:true;
     var a=el.getAttribute('aria-pressed');
     if(a==='true')return true;
     if(a==='false')return false;
@@ -96,6 +143,9 @@ const _hookJs = r'''
   }
   function onListing(){return /\/real-estate\/\d+/.test(location.pathname);}
   function listingUrl(el){
+    var dv=el.getAttribute('data-value')||'';
+    var mm=dv.match(/^(\d+)_/);
+    if(mm){var la=document.querySelector('a[href*="/real-estate/'+mm[1]+'"]');if(la)return la.href.split('?')[0].split('#')[0];}
     if(onListing())return location.href.split('?')[0].split('#')[0];
     var n=el;
     for(var i=0;i<10&&n;i++){
@@ -159,6 +209,12 @@ class _HomeState extends State<Home> {
   bool verifying = false;
   Completer<String>? _imgWait;
   int tab = 0;
+  bool bulkRunning = false;
+  bool _stopBulk = false;
+  final bulkCtrl = TextEditingController(text: '50');
+  int bSaved = 0, bChecked = 0, bWeb = 0, bFail = 0, bDup = 0, bTarget = 0, bPage = 1;
+  String bNow = '';
+  final Set<String> skipped = {};
   String browserUrl = 'https://www.realtor.ca';
   static const _ch = MethodChannel('realtor/share');
 
@@ -197,6 +253,7 @@ class _HomeState extends State<Home> {
       await _loadHistory();
       await _loadSettings();
       await _loadLinks();
+      await _loadSkipped();
       try {
         final t = await _ch.invokeMethod<String>('getInitial');
         if (t != null) _onShared(t);
@@ -279,6 +336,7 @@ class _HomeState extends State<Home> {
       _addLog('${m['m']} ${m['u']}');
     } else if (m['t'] == 'heart') {
       _addLog('♥ before=${m['before']} after=${m['after']} [${m['hint']}] listing=${m['listing']}');
+      if (bulkRunning) return; // hearts clicked by the auto mode itself
       if (m['after'] == false || m['before'] == true) return; // un-favourited
       var listing = (m['listing'] ?? '').toString();
       if (listing.isEmpty && RegExp(r'/real-estate/\d+').hasMatch(browserUrl)) {
@@ -288,72 +346,89 @@ class _HomeState extends State<Home> {
         setState(() => status = 'لینک خانه رو پیدا نکردم. از دکمه‌ی «ذخیره‌ی این صفحه» استفاده کن.');
         return;
       }
-      final agents = ((m['agents'] as List?) ?? []).map((e) => e.toString()).toList();
-      _enqueueFav(listing, agents);
+      _enqueueFav(listing);
     }
   }
 
   Future<void> _manualCapture() async {
     final url = browserUrl.split('?').first.split('#').first;
     if (RegExp(r'/agent/\d+').hasMatch(url)) {
-      _logLink(url, 'manual');
-      return processUrl(url);
+      final r = await processUrl(url);
+      if (r == 'saved' || r == 'dup') _logLink(url, 'manual');
+      return;
     }
-    if (RegExp(r'/real-estate/\d+').hasMatch(url)) {
-      var agents = <String>[];
-      try {
-        var r = (await browser.runJavaScriptReturningResult(_agentsJs)).toString();
-        if (r.startsWith('"')) r = jsonDecode(r) as String;
-        agents = ((jsonDecode(r)['links'] as List?) ?? []).map((e) => e.toString()).toList();
-      } catch (_) {}
-      return _enqueueFav(url, agents);
-    }
+    if (RegExp(r'/real-estate/\d+').hasMatch(url)) return _enqueueFav(url);
     setState(() => status = 'اول صفحه‌ی یه خانه (یا یه ریلتور) رو باز کن.');
   }
 
-  void _enqueueFav(String listing, List<String> agents) {
+  void _enqueueFav(String listing) {
+    if (bulkRunning) {
+      setState(() => status = 'حالت خودکار فعاله؛ بعد از پایانش امتحان کن.');
+      return;
+    }
     if (history.any((e) => e['source'] == listing)) {
       setState(() => status = 'این خانه قبلاً پردازش شده.');
       return;
     }
     if (_queue.any((j) => j['listing'] == listing)) return;
-    _logLink(listing, 'favorite');
-    _queue.add({'listing': listing, 'agents': agents});
+    _queue.add({'listing': listing});
     setState(() => status = '❤️ خانه به صف اضافه شد...');
     if (!_qRunning) _runQueue();
   }
 
   Future<void> _runQueue() async {
     _qRunning = true;
-    while (_queue.isNotEmpty) {
+    while (_queue.isNotEmpty && !bulkRunning) {
       while (busy) {
         await Future.delayed(const Duration(seconds: 1));
       }
-      final job = _queue.removeAt(0);
-      var agents = (job['agents'] as List).cast<String>();
-      if (agents.isEmpty) agents = await _agentsFromListing(job['listing'] as String);
-      if (agents.isEmpty) {
-        setState(() {
-          busy = false;
-          verifying = false;
-          status = '⚠️ ریلتوری تو صفحه‌ی این خانه پیدا نشد:\n${job['listing']}';
-        });
-        continue;
-      }
-      for (final a in agents) {
-        await processUrl(a, source: job['listing'] as String);
+      final listing = _queue.removeAt(0)['listing'] as String;
+      final r = await _handleHouse(listing);
+      final res = r['result'];
+      if (res == 'saved' || res == 'dup') {
+        await _logLink(listing, 'favorite'); // only complete/valid houses go to the links list
       }
     }
     _qRunning = false;
   }
 
-  Future<List<String>> _agentsFromListing(String url) async {
+  // Opens a house, skips it if the realtor has a website, otherwise extracts the realtor(s).
+  // result: 'saved' | 'dup' | 'website' | 'noagent' | 'fail'
+  Future<Map<String, dynamic>> _handleHouse(String listing, {int? maxNew}) async {
+    final info = await _agentsFromListing(listing);
+    final links = (info['links'] as List).cast<String>();
+    if (info['hasWebsite'] == true) {
+      setState(() => status = '🌐 ریلتور این خانه وبسایت داره؛ ذخیره نشد.');
+      return {'result': 'website', 'newCount': 0};
+    }
+    if (links.isEmpty) {
+      setState(() => status = '⚠️ ریلتوری تو صفحه‌ی این خانه پیدا نشد:\n$listing');
+      return {'result': 'noagent', 'newCount': 0};
+    }
+    var newCount = 0, dup = 0, web = 0;
+    for (final a in links) {
+      if (maxNew != null && newCount >= maxNew) break;
+      final r = await processUrl(a, source: listing);
+      if (r == 'saved') {
+        newCount++;
+      } else if (r == 'dup') {
+        dup++;
+      } else if (r == 'website') {
+        web++;
+      }
+    }
+    final res = newCount > 0 ? 'saved' : dup > 0 ? 'dup' : web > 0 ? 'website' : 'fail';
+    return {'result': res, 'newCount': newCount};
+  }
+
+  Future<Map<String, dynamic>> _agentsFromListing(String url) async {
     setState(() {
       busy = true;
       status = 'در حال باز کردن صفحه‌ی خانه...';
     });
     await wc.loadRequest(Uri.parse(url));
     var calm = 0;
+    var last = <String, dynamic>{'links': <String>[], 'hasWebsite': false};
     for (var i = 0; i < 150; i++) {
       await Future.delayed(const Duration(seconds: 1));
       try {
@@ -376,16 +451,158 @@ class _HomeState extends State<Home> {
         if (verifying) setState(() => verifying = false);
         calm++;
         final links = ((m['links'] as List?) ?? []).map((e) => e.toString()).toList();
-        if (links.isNotEmpty && calm >= 3) {
-          setState(() => busy = false);
-          return links;
-        }
+        last = {'links': links, 'hasWebsite': m['hasWebsite'] == true};
+        if (links.isNotEmpty && calm >= 3) break;
         if (calm >= 25) break;
       } catch (_) {}
     }
     verifying = false;
     setState(() => busy = false);
-    return [];
+    return last;
+  }
+
+  // ---------- automatic mode: go through the list, save N realtors ----------
+  Future<void> _loadSkipped() async {
+    final f = await _file('skipped.json');
+    if (await f.exists()) {
+      skipped.addAll((jsonDecode(await f.readAsString()) as List).map((e) => e.toString()));
+    }
+  }
+
+  Future<void> _addSkip(String url) async {
+    skipped.add(url);
+    await (await _file('skipped.json')).writeAsString(jsonEncode(skipped.toList()));
+  }
+
+  Future<Map<String, dynamic>?> _readList() async {
+    try {
+      var r = (await browser.runJavaScriptReturningResult(_cardsJs)).toString();
+      if (r.startsWith('"')) r = jsonDecode(r) as String;
+      return jsonDecode(r) as Map<String, dynamic>;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<String> _heart(String id, String mode) async {
+    try {
+      final js = _heartJs.replaceAll('__ID__', id).replaceAll('__MODE__', mode);
+      final r = await browser.runJavaScriptReturningResult(js);
+      return r.toString().replaceAll('"', '');
+    } catch (_) {
+      return 'err';
+    }
+  }
+
+  void _bLog(String s) => setState(() => bNow = s);
+
+  Future<void> startBulk() async {
+    final n = int.tryParse(bulkCtrl.text.trim()) ?? 0;
+    if (n <= 0) return setState(() => bNow = 'یه عدد معتبر بنویس');
+    if (busy || bulkRunning) return;
+    setState(() {
+      bulkRunning = true;
+      _stopBulk = false;
+      bTarget = n;
+      bSaved = 0;
+      bChecked = 0;
+      bWeb = 0;
+      bFail = 0;
+      bDup = 0;
+      bNow = 'شروع...';
+    });
+    try {
+      await _bulkLoop();
+    } finally {
+      if (mounted) setState(() => bulkRunning = false);
+    }
+  }
+
+  Future<void> _bulkLoop() async {
+    final seen = <String>{};
+    var stale = 0;
+    final rnd = Random();
+    while (!_stopBulk && bSaved < bTarget) {
+      Map<String, dynamic>? list;
+      for (var i = 0; i < 45; i++) {
+        list = await _readList();
+        if (list != null && (list['cards'] as List).isNotEmpty) break;
+        _bLog('منتظر لیست خانه‌ها... (تب «مرورگر» باید روی صفحه‌ی لیست جستجو باشه)');
+        await Future.delayed(const Duration(seconds: 2));
+        if (_stopBulk) return;
+      }
+      final cards = ((list?['cards'] as List?) ?? []).map((e) => e as Map<String, dynamic>).toList();
+      if (cards.isEmpty) {
+        _bLog('❌ لیست خانه‌ها پیدا نشد. تو تب «مرورگر» صفحه‌ی نتایج جستجو (نمای لیست) رو باز کن.');
+        return;
+      }
+      bPage = int.tryParse('${list!['page']}') ?? bPage;
+      for (final c in cards) {
+        if (_stopBulk || bSaved >= bTarget) break;
+        final id = c['id'].toString();
+        final href = c['href'].toString();
+        if (seen.contains(id)) continue;
+        seen.add(id);
+        if (skipped.contains(href) || history.any((e) => e['source'] == href)) continue;
+        setState(() => bChecked++);
+        _bLog('بررسی خانه $id ...');
+        final r = await _handleHouse(href, maxNew: bTarget - bSaved);
+        final res = r['result'];
+        if (res == 'saved') {
+          setState(() => bSaved += (r['newCount'] as int));
+          await _logLink(href, 'favorite');
+          await _heart(id, 'click');
+          await Future.delayed(const Duration(seconds: 2));
+          final st = await _heart(id, 'check');
+          if (st != 'full' && st != 'already') {
+            _bLog('⚠️ ریلتور ذخیره شد ولی فیوریت نشد (لاگین هستی؟)');
+          }
+        } else if (res == 'website') {
+          setState(() => bWeb++);
+          await _addSkip(href);
+        } else if (res == 'dup') {
+          setState(() => bDup++);
+          await _addSkip(href);
+        } else {
+          setState(() => bFail++);
+        }
+        await Future.delayed(Duration(seconds: 2 + rnd.nextInt(3)));
+      }
+      if (_stopBulk || bSaved >= bTarget) break;
+      // next page of results
+      final again = await _readList();
+      if (again == null || again['nextOk'] != true) {
+        _bLog('پایان لیست؛ صفحه‌ی بعدی نیست.');
+        break;
+      }
+      _bLog('رفتن به صفحه‌ی بعد...');
+      await browser.runJavaScript("document.getElementById('lnkNextResultsPage').click()");
+      final firstId = cards.first['id'];
+      var changed = false;
+      for (var i = 0; i < 20; i++) {
+        await Future.delayed(const Duration(milliseconds: 1500));
+        final l2 = await _readList();
+        final cs = (l2?['cards'] as List?) ?? [];
+        if (cs.isNotEmpty && (cs.first as Map)['id'] != firstId) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) {
+        stale++;
+        if (stale >= 2) {
+          _bLog('❌ نتونستم صفحه‌ی بعد رو باز کنم.');
+          break;
+        }
+      } else {
+        stale = 0;
+      }
+    }
+    if (bSaved >= bTarget) {
+      _bLog('✅ تمام شد: $bSaved ریلتور ذخیره شد.');
+    } else if (_stopBulk) {
+      _bLog('⏹ متوقف شد: $bSaved از $bTarget ذخیره شد.');
+    }
   }
 
   Future<void> _shareBrowserDebug() async {
@@ -502,23 +719,39 @@ class _HomeState extends State<Home> {
     return null;
   }
 
-  // Folder: <name>/ with text.txt and photo. Returns true if photo saved.
-  // lastError is empty when the text file was written and verified.
-  Future<bool> _writeFiles(Map<String, dynamic> e) async {
+  // Creates <name>/ with text.txt + photo. Returns true ONLY if both exist.
+  // If either is missing the folder is not kept and lastError explains why.
+  Future<bool> _writeFiles(Map<String, dynamic> e, {bool webviewFallback = true}) async {
     lastError = '';
+    final name = (e['name'] ?? '').toString().trim();
+    final infoTxt = (e['info'] ?? '').toString().trim();
+    final img = (e['photo'] ?? '').toString();
+    if (name.isEmpty) {
+      lastError = 'اسم ریلتور خالیه';
+      return false;
+    }
+    if (infoTxt.isEmpty) {
+      lastError = 'اطلاعات متنی ریلتور پیدا نشد';
+      return false;
+    }
+    if (img.isEmpty) {
+      lastError = 'عکس ریلتور پیدا نشد';
+      return false;
+    }
     late Directory dir;
+    var existed = false;
     try {
       if (savePath != null && !(await Permission.manageExternalStorage.isGranted)) {
         await Permission.manageExternalStorage.request();
       }
       dir = await _dirFor(e);
       lastDir = dir.path;
+      existed = await dir.exists();
       await dir.create(recursive: true);
-      final info = StringBuffer()
-        ..write('${e['name']}\r\n${(e['info'] ?? '').toString().replaceAll('\n', '\r\n')}');
+      final text = '$name\r\n${infoTxt.replaceAll('\n', '\r\n')}';
       // UTF-8 with BOM so Windows Notepad shows all characters correctly
       final txt = File('${dir.path}/text.txt');
-      await txt.writeAsBytes([0xEF, 0xBB, 0xBF, ...utf8.encode(info.toString())], flush: true);
+      await txt.writeAsBytes([0xEF, 0xBB, 0xBF, ...utf8.encode(text)], flush: true);
       if (!await txt.exists() || await txt.length() == 0) {
         throw Exception('text.txt not found after save');
       }
@@ -526,8 +759,21 @@ class _HomeState extends State<Home> {
       lastError = err.toString();
       return false;
     }
+    final ok = await _downloadPhoto(e, dir, webviewFallback);
+    if (!ok) {
+      lastError = 'عکس دانلود نشد؛ پوشه ساخته نشد';
+      if (!existed) {
+        try {
+          await dir.delete(recursive: true);
+        } catch (_) {}
+      }
+      return false;
+    }
+    return true;
+  }
+
+  Future<bool> _downloadPhoto(Map<String, dynamic> e, Directory dir, bool fallback) async {
     final img = (e['photo'] ?? '').toString();
-    if (img.isEmpty) return false;
     final uri = Uri.parse((e['url'] ?? 'https://www.realtor.ca').toString()).resolve(img);
     final ext = (RegExp(r'\.(png|webp|jpe?g)(\?|$)', caseSensitive: false)
                 .firstMatch(uri.toString())
@@ -550,6 +796,7 @@ class _HomeState extends State<Home> {
       await out.writeAsBytes(bytes);
       return true;
     } catch (_) {}
+    if (!fallback) return false;
     // Attempt 2: download inside the WebView (same browser session)
     try {
       _imgWait = Completer<String>();
@@ -600,22 +847,24 @@ class _HomeState extends State<Home> {
     final clean = url.split('?').first.split('#').first;
     if (RegExp(r'/real-estate/\d+').hasMatch(clean)) {
       ctrl.clear();
-      return _enqueueFav(clean, []); // a house link: find its agent(s)
+      return _enqueueFav(clean); // a house link: find its agent(s)
     }
-    _logLink(clean, 'manual');
-    await processUrl(url);
-    if (status.startsWith('✅')) ctrl.clear();
+    final r = await processUrl(url);
+    if (r == 'saved' || r == 'dup') _logLink(clean, 'manual');
+    if (r == 'saved') ctrl.clear();
   }
 
-  Future<void> processUrl(String url, {String? source}) async {
+  // returns: 'saved' | 'dup' | 'website' | 'fail'
+  Future<String> processUrl(String url, {String? source}) async {
     final id = _idOf(url);
     final dup = history.where((e) => e['id'] == id);
     if (dup.isNotEmpty) {
-      return setState(() => status = '⚠️ لینک تکراری است (${dup.first['name']})');
+      setState(() => status = '⚠️ ریلتور تکراری است (${dup.first['name']})');
+      return 'dup';
     }
     setState(() {
       busy = true;
-      status = 'در حال باز کردن صفحه...';
+      status = 'در حال باز کردن صفحه‌ی ریلتور...';
     });
     await wc.loadRequest(Uri.parse(url));
     Map<String, dynamic>? d;
@@ -657,12 +906,20 @@ class _HomeState extends State<Home> {
     verifying = false;
     final name = (d?['name'] ?? '').toString();
     if (d == null || name.isEmpty) {
-      return setState(() {
+      setState(() {
         busy = false;
-        status = 'نتونستم اطلاعات رو بخونم. دوباره امتحان کن.';
+        status = '❌ نتونستم اطلاعات ریلتور رو بخونم:\n$url';
       });
+      return 'fail';
     }
-    var info = (d['bio'] ?? '').toString();
+    if (d['hasWebsite'] == true) {
+      setState(() {
+        busy = false;
+        status = '🌐 $name وبسایت داره؛ ذخیره نشد.';
+      });
+      return 'website';
+    }
+    final info = (d['bio'] ?? '').toString();
     final entry = {
       'id': id,
       'url': url,
@@ -672,21 +929,21 @@ class _HomeState extends State<Home> {
       'source': source ?? '',
       'savedAt': DateTime.now().toIso8601String(),
     };
-    final photoOk = await _writeFiles(entry);
-    if (lastError.isNotEmpty) {
-      return setState(() {
+    final ok = await _writeFiles(entry);
+    if (!ok) {
+      setState(() {
         busy = false;
-        status =
-            '❌ فایل ذخیره نشد (تو تاریخچه ثبت نشد). دسترسی فایل‌ها یا پوشه‌ی ذخیره رو چک کن.\n$lastError';
+        status = '❌ $name ذخیره نشد: $lastError';
       });
+      return 'fail';
     }
     history.insert(0, entry);
     await _saveHistory();
     setState(() {
       busy = false;
-      status =
-          '✅ ذخیره شد: $name\n📁 $lastDir\n${info.isEmpty ? '⚠️ اطلاعات پیدا نشد\n' : ''}${photoOk ? '🖼 عکس ذخیره شد' : '⚠️ عکس دانلود نشد'}';
+      status = '✅ ذخیره شد: $name\n📁 $lastDir';
     });
+    return 'saved';
   }
 
   // ---------- Excel backup ----------
@@ -744,7 +1001,7 @@ class _HomeState extends State<Home> {
         };
         if (e['id'] == '' || history.any((h) => h['id'] == e['id'])) continue;
         history.add(e);
-        await _writeFiles(e);
+        await _writeFiles(e, webviewFallback: false);
         added++;
       }
       await _saveHistory();
@@ -817,9 +1074,7 @@ class _HomeState extends State<Home> {
           photo: photo,
           onResave: () async {
             final ok = await _writeFiles(e);
-            return lastError.isNotEmpty
-                ? '❌ $lastError'
-                : '✅ دوباره ذخیره شد: $lastDir${ok ? '' : '\n⚠️ عکس دانلود نشد'}';
+            return ok ? '✅ دوباره ذخیره شد: $lastDir' : '❌ $lastError';
           },
         ),
       ),
@@ -920,6 +1175,53 @@ class _HomeState extends State<Home> {
         ]),
       );
 
+  Widget _autoTab() => ListView(padding: const EdgeInsets.all(16), children: [
+        const Text('ذخیره‌ی خودکار ریلتورها', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+        const SizedBox(height: 6),
+        const Text(
+          'تو تب «مرورگر» اول لاگین کن و صفحه‌ی نتایج جستجو (نمای لیست) رو باز کن. بعد اینجا تعداد ریلتور رو بنویس و شروع رو بزن. '
+          'برنامه خونه‌ها رو یکی‌یکی باز می‌کنه، ریلتورهای بدون وبسایت رو ذخیره می‌کنه و خونه‌شون رو فیوریت می‌کنه. '
+          'وقتی خونه‌های صفحه تموم شد، میره صفحه‌ی بعد. تا وقتی کار تموم نشده، برنامه رو باز و صفحه رو روشن نگه دار.',
+          style: TextStyle(fontSize: 12),
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: bulkCtrl,
+          keyboardType: TextInputType.number,
+          enabled: !bulkRunning,
+          decoration: const InputDecoration(
+              border: OutlineInputBorder(), labelText: 'تعداد ریلتور برای ذخیره'),
+        ),
+        const SizedBox(height: 8),
+        Row(children: [
+          Expanded(
+            child: FilledButton.icon(
+              onPressed: (bulkRunning || busy) ? null : startBulk,
+              icon: const Icon(Icons.play_arrow),
+              label: const Text('شروع'),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: OutlinedButton.icon(
+              onPressed: bulkRunning ? () => setState(() => _stopBulk = true) : null,
+              icon: const Icon(Icons.stop),
+              label: const Text('توقف'),
+            ),
+          ),
+        ]),
+        const SizedBox(height: 16),
+        Text('ذخیره‌شده: $bSaved از $bTarget\n'
+            'خانه‌های بررسی‌شده: $bChecked\n'
+            'ریلتور دارای وبسایت (رد شد): $bWeb\n'
+            'ریلتور تکراری: $bDup\n'
+            'ناقص یا ناموفق (بدون عکس/اطلاعات): $bFail\n'
+            'صفحه‌ی لیست: $bPage'),
+        const SizedBox(height: 8),
+        if (bNow.isNotEmpty) Text(bNow),
+        if (status.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 8), child: Text(status, style: const TextStyle(fontSize: 12))),
+      ]);
+
   @override
   Widget build(BuildContext context) => PopScope(
         canPop: false,
@@ -927,7 +1229,7 @@ class _HomeState extends State<Home> {
           if (didPop) return;
           if (tab == 0 && await browser.canGoBack()) {
             browser.goBack();
-          } else if (tab == 1) {
+          } else if (tab != 0) {
             setState(() => tab = 0);
           } else {
             SystemNavigator.pop();
@@ -935,7 +1237,7 @@ class _HomeState extends State<Home> {
         },
         child: Scaffold(
           appBar: AppBar(
-            title: Text(tab == 0 ? 'realtor.ca' : 'ذخیره‌ی ریلتور'),
+            title: Text(tab == 0 ? 'realtor.ca' : (tab == 1 ? 'ذخیره‌ی ریلتور' : 'حالت خودکار')),
             actions: tab == 1
                 ? [
                     IconButton(
@@ -950,7 +1252,7 @@ class _HomeState extends State<Home> {
                 : null,
           ),
           body: Stack(children: [
-            IndexedStack(index: tab, children: [_browserTab(), _savedTab()]),
+            IndexedStack(index: tab, children: [_browserTab(), _savedTab(), _autoTab()]),
             // extraction panel: tiny when idle, visible while working
             Positioned(
               left: 0,
@@ -979,6 +1281,7 @@ class _HomeState extends State<Home> {
             destinations: const [
               NavigationDestination(icon: Icon(Icons.public), label: 'مرورگر'),
               NavigationDestination(icon: Icon(Icons.folder), label: 'ذخیره‌ها'),
+              NavigationDestination(icon: Icon(Icons.auto_mode), label: 'خودکار'),
             ],
           ),
         ),
